@@ -10,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.view.LifecycleCameraController
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
@@ -41,6 +42,9 @@ import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
 import com.google.accompanist.permissions.rememberPermissionState
 import com.google.accompanist.permissions.shouldShowRationale
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetectorOptions
 import tw.edu.pu.csim.s411418391.intent.ui.theme.IntentTheme
 
 class MainActivity : ComponentActivity() {
@@ -126,12 +130,12 @@ fun MainScreen(modifier: Modifier = Modifier) {
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // 4. 相機權限檢查、預覽與影像分析
+        // 4. 相機權限檢查、預覽與微笑辨識
         CameraPermission()
     }
 }
 
-@OptIn(ExperimentalPermissionsApi::class)
+@kotlin.OptIn(ExperimentalPermissionsApi::class)
 @Composable
 fun CameraPermission(modifier: Modifier = Modifier) {
     val cameraPermissionState = rememberPermissionState(
@@ -148,7 +152,6 @@ fun CameraPermission(modifier: Modifier = Modifier) {
         when {
             // 情況 A：已授權
             cameraPermissionState.status.isGranted -> {
-                // Text("✅ 權限已允許，可以使用相機！")
                 CameraPreview()
             }
 
@@ -201,6 +204,7 @@ fun CameraPermission(modifier: Modifier = Modifier) {
     }
 }
 
+@androidx.annotation.OptIn(ExperimentalGetImage::class)
 @Composable
 fun CameraPreview() {
     val context = LocalContext.current
@@ -209,32 +213,69 @@ fun CameraPreview() {
     // 影像分析結果
     var msg by remember { mutableStateOf("") }
 
+    // 1. 初始化 ML Kit 人臉偵測器
+    val detector = remember {
+        val options = FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
+            .build()
+        FaceDetection.getClient(options)
+    }
+
     val cameraController = remember(context, lifecycleOwner) {
         LifecycleCameraController(context).apply {
             cameraSelector = CameraSelector.DEFAULT_FRONT_CAMERA
 
-            // 處理即時影像分析：為相機控制器設定一個影像分析器
+            // 處理即時影像分析
             setImageAnalysisAnalyzer(
-                // 指定影像分析的執行緒 (Executor) 為 Android 主執行緒
                 ContextCompat.getMainExecutor(context)
-            ) { imageProxy -> // 相機傳給你的影格資料包
-                msg = "解析度：${imageProxy.width} x ${imageProxy.height}"
-                msg += "；旋轉角度：${imageProxy.imageInfo.rotationDegrees}"
+            ) { imageProxy ->
+                // 2. 取出 Android 底層原生影像
+                val mediaImage = imageProxy.image
 
-                // 釋放這幀影像資源，才會再傳送新影格過來分析
-                imageProxy.close()
+                if (mediaImage != null) {
+                    // 3. 轉換成 Google ML Kit 專用的輸入影像格式
+                    val image = InputImage.fromMediaImage(
+                        mediaImage,
+                        imageProxy.imageInfo.rotationDegrees
+                    )
+
+                    // 4. 將影像送入 ML Kit 進行分析
+                    detector.process(image)
+                        .addOnSuccessListener { faces ->
+                            val face = faces.firstOrNull() // 只取出畫面中偵測到的第一張人臉
+                            if (face == null) {
+                                msg = "👤 未偵測到人臉"
+                            } else {
+                                val smileProb = face.smilingProbability ?: 0f // 微笑機率
+                                val smileProbPercent = (smileProb * 100).toInt()
+                                msg = if (smileProb > 0.7f) {
+                                    "😄 微笑中！ (${smileProbPercent}%)"
+                                } else {
+                                    "😐 請微笑 (${smileProbPercent}%)"
+                                }
+                            }
+                        }
+                        .addOnCompleteListener {
+                            // 成功或失敗都會執行，確保影格資源被釋放
+                            imageProxy.close()
+                        }
+                } else {
+                    // 影像無效：立即釋放影格資源，避免相機緩衝區塞滿導致畫面卡死
+                    imageProxy.close()
+                }
             }
         }
     }
 
-    // 使用 DisposableEffect 管理相機綁定與銷毀，防止記憶體洩漏
+    // 使用 DisposableEffect 管理相機綁定與銷毀
     DisposableEffect(lifecycleOwner, cameraController) {
         cameraController.bindToLifecycle(lifecycleOwner)
 
         onDispose {
-            // 移除目前在相機控制器上設定的影像分析器，並停止發送影像影格
             cameraController.clearImageAnalysisAnalyzer()
             cameraController.unbind()
+            detector.close()
         }
     }
 
